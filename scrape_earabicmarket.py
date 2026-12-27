@@ -1,6 +1,6 @@
 """
 Scraper for Saudi Arabia Business Directory - earabicmarket.com
-Uses Playwright (headless Chromium) to bypass bot detection.
+Uses Playwright (headless Chromium) to read directory cards.
 
 Install:
     pip install playwright beautifulsoup4 lxml
@@ -15,9 +15,9 @@ import json
 import re
 import sys
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from lxml.html import fromstring
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -39,71 +39,43 @@ FIELDNAMES = [
 
 
 def parse_companies(html: str) -> list[dict]:
-    soup = BeautifulSoup(html, "lxml")
-    companies = []
-
-    # Each company is anchored by <span id="dlCompanies_lblCompany_N" class="company-name">
-    for name_span in soup.find_all("span", id=re.compile(r"^dlCompanies_lblCompany_\d+$")):
-        m = re.search(r"_(\d+)$", name_span["id"])
-        idx = m.group(1)
-
-        name = name_span.get_text(strip=True)
+    # Current ASP.NET cards and the previous template use different names.
+    doc = fromstring(html)
+    fields = {el.get("id"): el for el in doc.xpath('//*[@id]')}
+    companies, seen = [], set()
+    for key, element in fields.items():
+        match = re.fullmatch(r"dlCompanies_lblCompany(?:Name)?_(\d+)", key)
+        if not match or match[1] in seen:
+            continue
+        name = element.text_content().strip()
         if not name:
             continue
+        seen.add(match[1])
 
-        def by_id(prefix: str):
-            return soup.find(id=f"{prefix}_{idx}")
+        def field(*suffixes, attr=None):
+            for suffix in suffixes:
+                el = fields.get(f"dlCompanies_{suffix}_{match[1]}")
+                if el is not None:
+                    return (el.get(attr, "") if attr else el.text_content()).strip()
+            return ""
 
-        description = ""
-        desc_el = by_id("dlCompanies_lblDescription")
-        if desc_el:
-            description = desc_el.get_text(strip=True)
-
-        city = country = ""
-        city_el = by_id("dlCompanies_lblCity")
-        country_el = by_id("dlCompanies_Label1")
-        if city_el:
-            city = city_el.get_text(strip=True)
-        if country_el:
-            country = country_el.get_text(strip=True)
-
-        address = ""
-        addr_el = by_id("dlCompanies_lblAddress")
-        if addr_el:
-            address = addr_el.get_text(strip=True)
-
-        phone = ""
-        phone_el = by_id("dlCompanies_lblTelephone")
-        if phone_el:
-            phone = phone_el.get_text(strip=True)
-
-        website = ""
-        site_el = by_id("dlCompanies_lnkWebSite")
-        if site_el:
-            website = site_el.get_text(strip=True)
-
-        logo_url = ""
-        logo_el = by_id("dlCompanies_imgLogo")
-        if logo_el and logo_el.get("src"):
-            logo_url = urljoin(BASE_URL, logo_el["src"])
-
+        logo = field("imgCompanyLogo", "imgLogo", attr="src")
         companies.append({
-            "name": name, "description": description,
-            "city": city, "country": country, "address": address,
-            "phone": phone, "website": website, "logo_url": logo_url,
+            "name": name, "description": field("lblDescription"),
+            "city": field("lblCity"), "country": field("Label1"),
+            "address": field("lblAddress"), "phone": field("lblTelephone"),
+            "website": field("lnkWebSite"),
+            "logo_url": urljoin(BASE_URL, logo) if logo else "",
         })
-
     return companies
 
 
 def get_next_url(html: str, current_url: str) -> str | None:
-    """Find the '>' pagination link, avoiding loops if it points to current page."""
-    soup = BeautifulSoup(html, "lxml")
-    for a in soup.find_all("a", href=True):
-        if a.get_text(strip=True) == ">":
-            next_url = urljoin(BASE_URL, a["href"])
-            if next_url != current_url:
-                return next_url
+    for a in fromstring(html).xpath('//a[@href]'):
+        if a.text_content().strip() in (">", "›", "Next"):
+            url = urljoin(current_url, a.get("href"))
+            if url != current_url and urlsplit(url)[:3] == urlsplit(START_URL)[:3]:
+                return url
     return None
 
 
@@ -125,37 +97,21 @@ def scrape_all() -> list[dict]:
     print(f"  Max pages : {MAX_PAGES}\n")
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-blink-features=AutomationControlled",
-            ],
-        )
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-        )
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-        )
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US")
+        visited = set()
         page = context.new_page()
 
         url  = START_URL
         pnum = 1
 
-        while url and pnum <= MAX_PAGES:
+        while url and url not in visited and pnum <= MAX_PAGES:
+            visited.add(url)
             print(f"  Page {pnum:>3}: {url}")
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=60_000)
                 page.wait_for_timeout(2000)
-                page.wait_for_selector("span[id*='dlCompanies_lblCompany_']", timeout=30_000)
+                page.wait_for_selector("[id^='dlCompanies_lblCompanyName_'], [id^='dlCompanies_lblCompany_']", timeout=30_000)
             except PWTimeout:
                 print("  [WARN] Timeout waiting for content — trying anyway")
                 if pnum == 1:
